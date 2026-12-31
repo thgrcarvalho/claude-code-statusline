@@ -1590,6 +1590,38 @@ done
 assert_eq "same text on boundaries, ties, padding and non-integers" "" "$_ftbad"
 rm -rf "$TK"
 
+echo "--- Test 76: the auto-compact window behind used_percentage (CC 2.1.35x)"
+# The CLI sends the full model size but a percentage of the auto-compact window.
+SID76="test-window76-$$"; SD76="/tmp/claude_session_$SID76"; T76="$SD76.jsonl"; : > "$T76"
+# $1=used_percentage $2=cache_read $3=output $4=context_window_size $5=model id
+_w76() { printf '{"session_id":"%s","transcript_path":"%s","model":{"id":"%s","display_name":"M"},"context_window":{"total_input_tokens":1,"context_window_size":%s,"current_usage":{"input_tokens":2,"output_tokens":%s,"cache_creation_input_tokens":0,"cache_read_input_tokens":%s},"used_percentage":%s}}' \
+    "$SID76" "$T76" "${5:-claude-opus-5-6}" "${4:-1000000}" "$3" "$2" "$1" | bash "$SCRIPT" | strip_ansi | head -1; }
+_fresh76() { rm -rf "$SD76"; _w76 "$@"; }
+assert_contains "400k window, real 2.1.358 values" "ctx 47%/400k" "$(_fresh76 47 188661 911)"
+assert_contains "same window at 22%"               "ctx 22%/400k" "$(_fresh76 22 86239 380)"
+assert_contains "same window at 6%"                "ctx 6%/400k"  "$(_fresh76 6 22400 10)"
+assert_contains "a 450k window"                    "ctx 40%/450k" "$(_fresh76 40 180000 10)"
+assert_contains "a 200k window on a 1M model"      "ctx 75%/200k" "$(_fresh76 75 150000 10)"
+assert_contains "full window kept (exact)"         "ctx 47%/1000k" "$(_fresh76 47 470000 10)"
+assert_contains "full window kept (one point off)" "ctx 47%/1000k" "$(_fresh76 47 481000 10)"
+assert_contains "200k model kept"                  "ctx 47%/200k" "$(_fresh76 47 94000 10 200000)"
+assert_contains "a window larger than the model is refused" "ctx 5%/1000k" "$(_fresh76 5 400000 10)"
+assert_contains "100% proves nothing"              "ctx 100%/1000k" "$(_fresh76 100 450000 10)"
+_bad76=""
+for w in 100 150 200 300 400 500 600 700 800; do for p in 10 17 25 33 49 50 62 78 91; do
+  case "$(_fresh76 $p $((w * p * 10)) 10)" in *"ctx $p%/${w}k "*) ;; *) _bad76="$_bad76 $w@$p" ;; esac
+done; done
+assert_eq "windows of 100k-800k recovered from 10% up" "" "$_bad76"
+_fresh76 47 188661 911 >/dev/null
+echo "$(($(date +%s) - 5)) 0 100 claude-opus 188661 47 1000" > "$SD76/cache_log.txt"
+assert_contains "an entry logged with the full size does not override the same call" "ctx 47%/400k" "$(_w76 47 188661 911)"
+# After /compact the CLI sends 0%: the percentage of postTokens needs the remembered window.
+printf '{"type":"system","subtype":"compact_boundary","timestamp":"%s","compactMetadata":{"trigger":"auto","preTokens":390000,"postTokens":40000}}\n' \
+  "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" > "$T76"
+assert_contains "window remembered after /compact" "ctx 10%/400k" "$(_w76 0 0 0)"
+assert_contains "but not for another model"        "ctx 4%/1000k" "$(_w76 0 0 0 1000000 claude-fable-5-2)"
+rm -rf "$SD76" "$T76"
+
 # ─── Summary ─────────────────────────────────────────────────────────────────
 echo ""
 echo "==========================================="
