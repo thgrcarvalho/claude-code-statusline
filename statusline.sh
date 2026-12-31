@@ -753,6 +753,36 @@ function fc(v) {
   read -r _fc_cost; read -r _fc_local; read -r _fc_compact; } <<< "$_nums"
 [ -n "$local_cost_val" ] || have_local=0
 
+# The window the percentage is measured against. CC 2.1.35x auto-compacts some 1M models at a
+# smaller window (400k for Opus 5.6) and computes used_percentage from that window, but
+# context_window_size stays the model's full size and no stdin field, state file or transcript
+# line carries the window. So derive it: tokens / percentage, whose rounding leaves a range
+# (at 47% of 400k: 397k-406k), and take the roundest size in it. The full size stays when it
+# explains the percentage to within a point. Below about 5% the range is too wide to be
+# exact; a session's system prompt alone is past that. 100k is the CLI's minimum window.
+# ctx_window.txt keeps "<model id> <kb>" for the renders after /compact, where the CLI sends 0%.
+if [ "$mode" = stdin ]; then
+  _w_file="${TURN_DIR}/ctx_window.txt"; _w_old=""
+  [ -f "$_w_file" ] && read -r _w_old < "$_w_file" 2>/dev/null
+  _w_tok=$((tok_fresh + tok_cr + tok_cw))
+  if [ "$ctx_pct" -gt 0 ] && [ "$ctx_pct" -lt 100 ] && [ "$_w_tok" -gt 0 ] && [ "$ctx_kb" -gt 100 ]; then
+    _w_diff=$((_w_tok / (ctx_kb * 10) - ctx_pct))
+    if [ "$_w_diff" -lt -1 ] || [ "$_w_diff" -gt 1 ]; then
+      _w_lo=$((_w_tok * 200 / (2 * ctx_pct + 1))); _w_hi=$((_w_tok * 200 / (2 * ctx_pct - 1)))
+      for _w_step in 100000 50000 10000 1000; do
+        _w=$(((_w_tok * 100 / ctx_pct + _w_step / 2) / _w_step * _w_step))
+        [ "$_w" -ge "$_w_lo" ] && [ "$_w" -le "$_w_hi" ] || continue
+        [ "$_w" -ge 100000 ] && [ "$_w" -lt "${ctx_kb}000" ] && ctx_kb=$((_w / 1000))
+        break
+      done
+    fi
+    [ "$_w_old" = "$model_id $ctx_kb" ] || echo "$model_id $ctx_kb" > "$_w_file" 2>/dev/null
+  elif [ "$ctx_pct" = 0 ] && [ -n "$model_id" ] && [ "${_w_old% *}" = "$model_id" ]; then
+    _w=${_w_old##* }
+    case "$_w" in ''|*[!0-9]*) ;; *) [ "$_w" -ge 100 ] && [ "$_w" -lt "$ctx_kb" ] && ctx_kb=$_w ;; esac
+  fi
+fi
+
 if [ "$ctx_pct" -lt 50 ]; then ctx_color=$GREEN
 elif [ "$ctx_pct" -lt 80 ]; then ctx_color=$YELLOW
 else ctx_color=$RED; fi
@@ -1279,7 +1309,11 @@ fi
 # opusplan reflects each model's own context immediately without waiting for a new API call.
 # Skip when stored ctx_pct=0 — compact or fresh state where the first-pass post-compact
 # recovery already produced the correct ctx_str; don't clobber it.
+# An entry with the live percentage and cached size is the call stdin describes: keep the live
+# window, since entries logged before it was derived hold the full model size.
 if [ -n "$model_last_ctx_pct" ] && [ "$model_last_ctx_pct" != "0" ] && [ -n "$model_last_ctx_kb" ]; then
+  [ "$model_last_ctx_pct" = "$ctx_pct" ] && [ "$model_last_cached" = "$((tok_cr + tok_cw))" ] \
+    && model_last_ctx_kb=$ctx_kb
   ctx_pct=$model_last_ctx_pct
   ctx_kb=$model_last_ctx_kb
   if [ "$ctx_pct" -lt 50 ]; then ctx_color=$GREEN
